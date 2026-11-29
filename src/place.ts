@@ -426,15 +426,24 @@ export function restoreScroll(
     const cancel = (): void => finish('cancelled')
 
     const attempt = (final: boolean): void => {
-        const top = getTop()
-        if (top === undefined) {
+        // A scroller that left the document has no layout to scroll and never will again.
+        if (!scroller.isConnected) return finish('cancelled')
+        let top: number | undefined
+        try {
+            top = getTop()
+        } catch (error) {
+            console.error('[place] getTop failed', error)
+            return finish('cancelled')
+        }
+        if (top === undefined || !Number.isFinite(top)) {
             if (final) finish('missing')
             return
         }
+        const wanted = Math.max(top, 0)
         const max = Math.max(scroller.scrollHeight - scroller.clientHeight, 0)
-        if (max < top && !final) return
-        scroller.scrollTop = Math.min(top, max)
-        finish(max < top ? 'clamped' : 'reached')
+        if (max < wanted && !final) return
+        scroller.scrollTop = Math.min(wanted, max)
+        finish(max < wanted ? 'clamped' : 'reached')
     }
 
     const observer = win?.ResizeObserver ? new win.ResizeObserver(() => attempt(false)) : undefined

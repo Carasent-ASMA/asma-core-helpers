@@ -525,6 +525,30 @@ describe('restoreScroll', () => {
         Object.defineProperty(element, 'clientHeight', { get: () => 500 })
         win.document.body.appendChild(element)
         const resizes = new Set<() => void>()
+        const liveMutationObservers = new Set<object>()
+        const RealMutationObserver = win.MutationObserver
+        ;(win as unknown as { MutationObserver: unknown }).MutationObserver = class extends RealMutationObserver {
+            constructor(callback: MutationCallback) {
+                super(callback)
+                liveMutationObservers.add(this)
+            }
+            disconnect() {
+                liveMutationObservers.delete(this)
+                super.disconnect()
+            }
+        }
+        const inputListeners = new Set<string>()
+        const inputTypes = ['wheel', 'touchstart', 'keydown', 'pointerdown']
+        const addEventListener = win.addEventListener.bind(win)
+        const removeEventListener = win.removeEventListener.bind(win)
+        win.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
+            if (inputTypes.includes(type)) inputListeners.add(type)
+            addEventListener(type, listener, options as AddEventListenerOptions)
+        }) as typeof win.addEventListener
+        win.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
+            if (inputTypes.includes(type)) inputListeners.delete(type)
+            removeEventListener(type, listener, options as EventListenerOptions)
+        }) as typeof win.removeEventListener
         ;(win as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
             constructor(private readonly callback: () => void) {}
             observe() {
@@ -540,7 +564,23 @@ describe('restoreScroll', () => {
                 height = next
                 resizes.forEach((callback) => callback())
             },
+            /** Everything `restoreScroll` attaches that must be gone once it is done. */
+            leaks: () => ({
+                inputListeners: [...inputListeners].sort(),
+                resizeObservers: resizes.size,
+                mutationObservers: liveMutationObservers.size,
+            }),
         }
+    }
+
+    const NO_LEAKS = { inputListeners: [], resizeObservers: 0, mutationObservers: 0 }
+    const ARMED = { inputListeners: ['keydown', 'pointerdown', 'touchstart', 'wheel'], resizeObservers: 1, mutationObservers: 1 }
+
+    function silenceConsoleError(): { calls: unknown[][]; restore: () => void } {
+        const original = console.error
+        const calls: unknown[][] = []
+        console.error = (...args: unknown[]) => void calls.push(args)
+        return { calls, restore: () => (console.error = original) }
     }
 
     it('waits until the content is tall enough, then scrolls once', async () => {
@@ -606,5 +646,160 @@ describe('restoreScroll', () => {
         grow(2000)
         assert.deepEqual(results, ['first:cancelled', 'second:reached'])
         assert.equal(element.scrollTop, 300)
+    })
+
+    it('cancels and tears everything down when getTop throws on the first attempt', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow, leaks } = scroller(win)
+        const errors = silenceConsoleError()
+        const results: string[] = []
+        let calls = 0
+        try {
+            const cancel = place.restoreScroll(
+                element,
+                () => {
+                    calls++
+                    throw new Error('boom')
+                },
+                { onDone: (done) => results.push(done) },
+            )
+            assert.equal(typeof cancel, 'function')
+            assert.deepEqual(results, ['cancelled'])
+            assert.deepEqual(leaks(), NO_LEAKS)
+            grow(2000)
+            win.dispatchEvent(new win.Event('wheel'))
+            cancel()
+            assert.equal(calls, 1)
+            assert.deepEqual(results, ['cancelled'])
+            assert.equal(errors.calls.length, 1)
+        } finally {
+            errors.restore()
+        }
+        const results2: string[] = []
+        place.restoreScroll(element, () => 300, { onDone: (done) => results2.push(done) })
+        grow(2000)
+        assert.deepEqual(results2, ['reached'])
+    })
+
+    it('cancels and tears everything down when getTop throws later, on a resize or at the timeout', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow, leaks } = scroller(win)
+        const errors = silenceConsoleError()
+        try {
+            const onResize: string[] = []
+            let throwNow = false
+            place.restoreScroll(
+                element,
+                () => {
+                    if (throwNow) throw new Error('boom on resize')
+                    return 1200
+                },
+                { onDone: (done) => onResize.push(done) },
+            )
+            assert.deepEqual(leaks(), ARMED)
+            throwNow = true
+            grow(2000)
+            assert.deepEqual(onResize, ['cancelled'])
+            assert.deepEqual(leaks(), NO_LEAKS)
+            grow(3000)
+            assert.deepEqual(onResize, ['cancelled'])
+
+            const onTimeout: string[] = []
+            let throwAtTimeout = false
+            place.restoreScroll(
+                element,
+                () => {
+                    if (throwAtTimeout) throw new Error('boom at timeout')
+                    return undefined
+                },
+                { timeoutMs: 10, onDone: (done) => onTimeout.push(done) },
+            )
+            throwAtTimeout = true
+            await waitUntil(() => onTimeout.length > 0)
+            await settle()
+            assert.deepEqual(onTimeout, ['cancelled'])
+            assert.deepEqual(leaks(), NO_LEAKS)
+            assert.equal(errors.calls.length, 2)
+        } finally {
+            errors.restore()
+        }
+    })
+
+    it('cancels at once for a scroller that is already detached', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow, leaks } = scroller(win)
+        element.remove()
+        const results: string[] = []
+        let calls = 0
+        place.restoreScroll(
+            element,
+            () => {
+                calls++
+                return 100
+            },
+            { onDone: (done) => results.push(done) },
+        )
+        grow(2000)
+        assert.deepEqual(results, ['cancelled'])
+        assert.equal(calls, 0)
+        assert.equal(element.scrollTop, 0)
+        assert.deepEqual(leaks(), NO_LEAKS)
+    })
+
+    it('cancels when the scroller is removed mid-restore, on a resize or at the timeout', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow, leaks } = scroller(win)
+        const onResize: string[] = []
+        place.restoreScroll(element, () => 1200, { onDone: (done) => onResize.push(done) })
+        grow(1000)
+        assert.deepEqual(onResize, [])
+        assert.deepEqual(leaks(), ARMED)
+        element.remove()
+        grow(2000)
+        assert.deepEqual(onResize, ['cancelled'])
+        assert.equal(element.scrollTop, 0)
+        assert.deepEqual(leaks(), NO_LEAKS)
+
+        win.document.body.appendChild(element)
+        grow(900)
+        const onTimeout: string[] = []
+        place.restoreScroll(element, () => 1200, { timeoutMs: 10, onDone: (done) => onTimeout.push(done) })
+        element.remove()
+        await waitUntil(() => onTimeout.length > 0)
+        assert.deepEqual(onTimeout, ['cancelled'])
+        assert.equal(element.scrollTop, 0)
+        assert.deepEqual(leaks(), NO_LEAKS)
+    })
+
+    it('treats a non-finite top as not answered: no jump to 0, no false reached', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        grow(2000)
+        element.scrollTop = 300
+        const results: string[] = []
+        place.restoreScroll(element, () => Number.NaN, { timeoutMs: 10, onDone: (done) => results.push(done) })
+        grow(3000)
+        assert.deepEqual(results, [])
+        assert.equal(element.scrollTop, 300)
+        await waitUntil(() => results.length > 0)
+        assert.deepEqual(results, ['missing'])
+        assert.equal(element.scrollTop, 300)
+
+        const infinite: string[] = []
+        place.restoreScroll(element, () => Number.POSITIVE_INFINITY, { timeoutMs: 10, onDone: (done) => infinite.push(done) })
+        await waitUntil(() => infinite.length > 0)
+        assert.deepEqual(infinite, ['missing'])
+        assert.equal(element.scrollTop, 300)
+    })
+
+    it('clamps a negative top to 0', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        grow(2000)
+        element.scrollTop = 300
+        let result: string | undefined
+        place.restoreScroll(element, () => -50, { onDone: (done) => (result = done) })
+        assert.equal(result, 'reached')
+        assert.equal(element.scrollTop, 0)
     })
 })
