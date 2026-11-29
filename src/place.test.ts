@@ -230,6 +230,90 @@ describe('back and forward', () => {
         assert.equal(tab.events.filter((event) => event === 'restore').length, restores)
     })
 
+    it('keeps the real source entry when an armed overlay defers a push', async () => {
+        const tab = openTab()
+        const homeKey = (tab.win.history.state as { key: string }).key
+        tab.history.push('/messages?tab=flagged')
+        const listKey = (tab.win.history.state as { key: string }).key
+        tab.store.write('messages', { tab: 'flagged', scroll: 640 })
+
+        const overlay = __inspectOverlayBackForTests__(tab.win)
+        assert.ok(overlay)
+        overlay.lastGestureAt = Math.max(Date.now(), overlay.lastPopstateAt + 1)
+
+        const overlayBack = overlayAdapters.get(tab.win)
+        assert.ok(overlayBack)
+        overlayBack.enabled = true
+        let closeCalls = 0
+        const unregister: () => void = overlayBack.register(() => {
+            closeCalls += 1
+            unregister()
+        })
+
+        tab.history.push('/messages/9')
+        assert.equal(tab.win.location.pathname, '/messages', 'the overlay defers the route push')
+        await waitUntil(() => tab.win.location.pathname === '/messages/9')
+        await flush()
+
+        const itemKey = (tab.win.history.state as { key: string }).key
+        const listRecord = JSON.parse(tab.win.sessionStorage.getItem(`place:${listKey}`) ?? 'null') as {
+            owner: string
+            at: number
+            from?: string
+            fromKey?: string
+            areas: Record<string, unknown>
+        }
+        const itemRecord = JSON.parse(tab.win.sessionStorage.getItem(`place:${itemKey}`) ?? 'null') as {
+            owner: string
+            at: number
+            from?: string
+            fromKey?: string
+            areas: Record<string, unknown>
+        }
+
+        assert.equal(closeCalls, 1)
+        assert.equal(listRecord.from, '/home')
+        assert.equal(listRecord.fromKey, homeKey)
+        assert.deepEqual(listRecord.areas, { messages: { tab: 'flagged', scroll: 640 } })
+        assert.equal(itemRecord.from, '/messages?tab=flagged')
+        assert.equal(itemRecord.fromKey, listKey)
+        assert.deepEqual(itemRecord.areas, {})
+        assert.deepEqual(storedPlaceKeys(tab.win).sort(), [`place:${itemKey}`, `place:${listKey}`].sort())
+    })
+
+    it('restores every entry through Back twice and Forward twice after tab replacements', async () => {
+        const tab = openTab()
+        const homePlace = { scroll: 24, state: { section: 'home' } }
+        const listPlace = { tab: 'flagged', scroll: 640, state: { filter: 'active' } }
+        const itemPlace = { scroll: 88, state: { expanded: true } }
+        tab.store.write('home', homePlace)
+
+        tab.history.push('/messages')
+        tab.store.write('messages', { tab: 'inbox', scroll: 120, state: { filter: 'active' } })
+        tab.history.replace('/messages?tab=unread')
+        tab.store.write('messages', { tab: 'unread', scroll: 320, state: { filter: 'active' } })
+        tab.history.replace('/messages?tab=flagged')
+        tab.store.write('messages', listPlace)
+        tab.history.push('/messages/9')
+        tab.store.write('item', itemPlace)
+
+        await back(tab)
+        assert.equal(tab.win.location.href, 'https://dev.adopus.no/messages?tab=flagged')
+        assert.deepEqual(tab.store.read('messages'), listPlace)
+
+        await back(tab)
+        assert.equal(tab.win.location.href, 'https://dev.adopus.no/home')
+        assert.deepEqual(tab.store.read('home'), homePlace)
+
+        await forward(tab)
+        assert.equal(tab.win.location.href, 'https://dev.adopus.no/messages?tab=flagged')
+        assert.deepEqual(tab.store.read('messages'), listPlace)
+
+        await forward(tab)
+        assert.equal(tab.win.location.href, 'https://dev.adopus.no/messages/9')
+        assert.deepEqual(tab.store.read('item'), itemPlace)
+    })
+
     it('reset() forgets the place and tells the page to start fresh', async () => {
         const tab = openTab()
         tab.history.push('/messages')
