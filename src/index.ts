@@ -42,6 +42,14 @@ export * from './clients/srvAuth.js'
 export * from './interfaces/enums.js'
 
 export * from './g-definitions.js'
+export {
+    PLACE_VERSION,
+    getPlaceStore,
+    restoreScroll,
+    type PlaceEvent,
+    type PlaceStore,
+    type RestoreScrollResult,
+} from './place.js'
 
 export * from './helpers/validateNorwegianPersonalNumber.js'
 export * from './helpers/generateSyntheticNorwegianNumber.js'

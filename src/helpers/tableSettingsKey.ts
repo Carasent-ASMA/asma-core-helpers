@@ -1,6 +1,6 @@
 import { subscribeToHistory } from '../g-definitions.js'
 import { registerCallbackOnSrvAuthEvents } from './generateSrvAuthBindings.js'
-import { realWindow } from './getSubdomain.js'
+import { readSignedInIds } from './readSignedInIds.js'
 
 export interface TableSettingsKeyOptions {
     /**
@@ -21,23 +21,6 @@ export interface TableSettingsKeyOptions {
  */
 const TABLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 const CONTEXT_PATTERN = /^[A-Za-z0-9-]{0,32}$/
-
-function readUserAndCustomerId(): { userId: string; customerId: string } | undefined {
-    try {
-        const metadata = realWindow.__ASMA__SHELL__?.auth_bindings?.getMetadata()
-        // The shell fills these from a server response, so check them at runtime, whatever the types promise.
-        const userId: unknown = metadata?.user_id
-        const customerId: unknown = metadata?.customer_id
-
-        if (typeof userId !== 'string' || userId === '' || typeof customerId !== 'string' || customerId === '') {
-            return undefined
-        }
-
-        return { userId, customerId }
-    } catch {
-        return undefined
-    }
-}
 
 function sanitizeContext(context: unknown): string {
     return typeof context === 'string' && CONTEXT_PATTERN.test(context) ? context : ''
@@ -67,7 +50,7 @@ export function getTableSettingsKey(tableId: string, options?: TableSettingsKeyO
         return undefined
     }
 
-    const ids = readUserAndCustomerId()
+    const ids = readSignedInIds()
 
     if (!ids) {
         return undefined

@@ -1,0 +1,526 @@
+import assert from 'node:assert/strict'
+import { after, afterEach, before, describe, it } from 'node:test'
+
+import { createBrowserHistory } from 'history'
+import type { History } from 'history'
+import { JSDOM } from 'jsdom'
+
+import { __inspectOverlayBackForTests__, finishOverlayBackInstall, installOverlayBackPopstateListener } from './overlayBack.ts'
+
+// The auth event bus reads `window` at import time, so a jsdom window is installed as the global first and the
+// modules are imported dynamically afterwards, like `tableSettingsKey.test.ts` does. Every test still gets its
+// own window (= its own tab), wired exactly like `getHistory()` wires the shell's.
+const globalDom = new JSDOM('', { url: 'https://dev.adopus.no/', pretendToBeVisual: true })
+const GLOBAL_NAMES = ['window', 'document', 'localStorage', 'location'] as const
+
+const USER = { user_id: 'user-1', customer_id: 'tenant-1' }
+
+let place: typeof import('./place.ts')
+let authBindings: typeof import('./helpers/generateSrvAuthBindings.ts')
+
+type Metadata = { user_id?: string; customer_id?: string } | undefined
+type TestWindow = Window & {
+    __ASMA__SHELL__?: { auth_bindings?: { getMetadata: () => Metadata } }
+}
+
+interface Tab {
+    win: TestWindow
+    history: History
+    store: import('./place.ts').PlaceStore
+    events: string[]
+    signIn: (metadata: Metadata) => void
+}
+
+const openTabs: Tab[] = []
+const overlayAdapters = new WeakMap<Window, ReturnType<typeof installOverlayBackPopstateListener>>()
+
+function createWindow(url: string): TestWindow {
+    return new JSDOM('', { url, pretendToBeVisual: true }).window as unknown as TestWindow
+}
+
+/** Mirrors `getHistory()`: overlay listener, key minting, history, overlay wrap, place store. */
+function install(win: TestWindow, metadata: Metadata = USER): Tab {
+    let current = metadata
+    win.__ASMA__SHELL__ = { auth_bindings: { getMetadata: () => current } }
+    overlayAdapters.set(win, installOverlayBackPopstateListener(win))
+    const freshEntry = place.mintHistoryKey(win)
+    const history = createBrowserHistory({ window: win as Window & typeof globalThis })
+    finishOverlayBackInstall(win, history)
+    const store = place.installPlaceStore(win, history, freshEntry)
+    const events: string[] = []
+    store.listen((event) => events.push(event))
+    const tab = { win, history, store, events, signIn: (next: Metadata) => (current = next) }
+    openTabs.push(tab)
+    return tab
+}
+
+const openTab = (url = 'https://dev.adopus.no/home', metadata?: Metadata) => install(createWindow(url), metadata)
+
+/** A reload or a cross-document Back: same history entry and same tab storage, new document. */
+function reload(tab: Tab, url = tab.win.location.href): Tab {
+    tab.win.dispatchEvent(new tab.win.Event('pagehide'))
+    return reopenWithStorageOf(tab, url)
+}
+
+/** A duplicated tab copies the history entry and sessionStorage while the original stays open. */
+function duplicate(tab: Tab): Tab {
+    return reopenWithStorageOf(tab, tab.win.location.href)
+}
+
+function reopenWithStorageOf(tab: Tab, url: string): Tab {
+    const win = createWindow(url)
+    for (const key of Object.keys(tab.win.sessionStorage)) {
+        win.sessionStorage.setItem(key, tab.win.sessionStorage.getItem(key) ?? '')
+    }
+    win.history.replaceState(tab.win.history.state, '', url)
+    return install(win)
+}
+
+const storedPlaceKeys = (win: Window) => Object.keys(win.sessionStorage).filter((key) => key.startsWith('place:'))
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const start = Date.now()
+    while (!predicate()) {
+        if (Date.now() - start > timeoutMs) throw new Error('waitUntil: timed out')
+        await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+}
+
+const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function back(tab: Tab): Promise<void> {
+    const href = tab.win.location.href
+    tab.win.history.back()
+    await waitUntil(() => tab.win.location.href !== href)
+}
+
+async function forward(tab: Tab): Promise<void> {
+    const href = tab.win.location.href
+    tab.win.history.forward()
+    await waitUntil(() => tab.win.location.href !== href)
+}
+
+const flush = () => settle(300)
+
+before(async () => {
+    const globals = globalThis as Record<string, unknown>
+    for (const name of GLOBAL_NAMES) {
+        Object.defineProperty(globals, name, {
+            value: (globalDom.window as unknown as Record<string, unknown>)[name],
+            configurable: true,
+            writable: true,
+        })
+    }
+    place = await import('./place.ts')
+    authBindings = await import('./helpers/generateSrvAuthBindings.ts')
+})
+
+afterEach(() => {
+    for (const tab of openTabs.splice(0)) place.__disposePlaceStoreForTests__(tab.store)
+})
+
+after(() => {
+    const globals = globalThis as Record<string, unknown>
+    for (const name of GLOBAL_NAMES) delete globals[name]
+    globalDom.window.close()
+})
+
+describe('history keys', () => {
+    it('gives a stateless entry its own key and keeps an existing one', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        assert.equal(place.mintHistoryKey(win), true)
+        const key = (win.history.state as { key: string }).key
+        assert.ok(key && key !== 'default')
+
+        assert.equal(place.mintHistoryKey(win), false)
+        assert.equal((win.history.state as { key: string }).key, key)
+
+        const history = createBrowserHistory({ window: win as Window & typeof globalThis })
+        assert.equal(history.location.key, key)
+    })
+
+    it('gives an in-page #anchor entry its own key, so it does not share one place with others', async () => {
+        const tab = openTab('https://dev.adopus.no/help')
+        tab.win.location.hash = 'section'
+        await settle()
+        tab.history.push('/elsewhere')
+        await back(tab)
+        const key = (tab.win.history.state as { key?: string }).key
+        assert.ok(key && key !== 'default')
+    })
+})
+
+describe('back and forward', () => {
+    it('brings the list back with its tab after a tab switch (replace), a push and Back', async () => {
+        const tab = openTab()
+        tab.history.push('/messages?tab=inbox')
+        tab.store.write('messages', { tab: 'inbox', scroll: 120 })
+
+        tab.history.replace('/messages?tab=outbox-new')
+        tab.store.write('messages', { tab: 'outbox-new', scroll: 640 })
+        assert.equal(tab.win.history.length, 2, 'a tab switch adds no Back step')
+
+        tab.history.push('/messages/9')
+        assert.equal(tab.store.read('messages'), undefined, 'the opened page starts fresh')
+        assert.equal(tab.events.at(-1), 'fresh')
+
+        await back(tab)
+        assert.equal(tab.win.location.search, '?tab=outbox-new')
+        assert.deepEqual(tab.store.read('messages'), { tab: 'outbox-new', scroll: 640 })
+        assert.equal(tab.events.at(-1), 'restore')
+
+        await back(tab)
+        assert.equal(tab.win.location.pathname, '/home')
+        assert.equal(tab.store.read('messages'), undefined)
+
+        await forward(tab)
+        assert.deepEqual(tab.store.read('messages'), { tab: 'outbox-new', scroll: 640 })
+    })
+
+    it('opens a new visit to the same page fresh', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await back(tab)
+        tab.history.push('/messages')
+        assert.equal(tab.store.read('messages'), undefined)
+    })
+
+    it('restores after a reload, and only after the place was left from that entry', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        assert.equal(tab.store.read('messages'), undefined, 'not while the user is still on the visit that wrote it')
+
+        const reloaded = reload(tab)
+        assert.deepEqual(reloaded.store.read('messages'), { scroll: 640 })
+    })
+
+    it('starts a fresh document entry (typed URL, login return) fresh', () => {
+        const tab = openTab('https://dev.adopus.no/messages')
+        tab.store.write('messages', { scroll: 640 })
+        assert.equal(tab.store.read('messages'), undefined)
+    })
+
+    it('does not restore when Back only closes an open overlay', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        tab.history.push('/messages/9')
+        await back(tab)
+        const restores = tab.events.filter((event) => event === 'restore').length
+
+        const overlay = __inspectOverlayBackForTests__(tab.win)
+        assert.ok(overlay)
+        overlay.lastGestureAt = Math.max(Date.now(), overlay.lastPopstateAt + 1)
+
+        const overlayBack = overlayAdapters.get(tab.win)
+        assert.ok(overlayBack)
+        overlayBack.enabled = true
+        let closed = 0
+        const unregister = overlayBack.register(() => {
+            closed += 1
+            unregister()
+        })
+        tab.win.history.back()
+        await waitUntil(() => closed === 1)
+        await settle()
+
+        assert.equal(tab.win.location.pathname, '/messages')
+        assert.equal(tab.events.filter((event) => event === 'restore').length, restores)
+    })
+
+    it('reset() forgets the place and tells the page to start fresh', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        tab.history.push('/messages/9')
+        await back(tab)
+        tab.store.reset()
+        assert.equal(tab.events.at(-1), 'fresh')
+        assert.equal(tab.store.read('messages'), undefined)
+    })
+})
+
+describe('cameFrom (header ←)', () => {
+    it('is true right after opening a page from the list', () => {
+        const tab = openTab()
+        tab.history.push('/customers?status=active')
+        tab.history.push('/customers/7')
+        assert.equal(tab.store.cameFrom((url) => url.pathname === '/customers'), true)
+    })
+
+    it('is false on a deep link', () => {
+        const tab = openTab('https://dev.adopus.no/customers/7')
+        assert.equal(tab.store.cameFrom(() => true), false)
+    })
+
+    it('tells a detail param apart on the same pathname', () => {
+        const tab = openTab()
+        tab.history.push('/customers?employee=1')
+        tab.history.push('/customers?employee=2')
+        assert.equal(tab.store.cameFrom((url) => !url.searchParams.has('employee')), false)
+    })
+
+    it('follows a section tab switch (replace) made before opening the item', () => {
+        const tab = openTab()
+        tab.history.push('/messages/inbox')
+        tab.history.replace('/messages/outbox-new')
+        tab.history.push('/messages/item/7')
+        assert.equal(tab.store.cameFrom((url) => url.pathname === '/messages/outbox-new'), true)
+    })
+
+    it('sees a filter changed on the list after coming back to it', async () => {
+        const tab = openTab()
+        tab.history.push('/customers')
+        tab.history.push('/customers/7')
+        await back(tab)
+        tab.history.replace('/customers?status=active')
+        await forward(tab)
+        assert.equal(tab.store.cameFrom((url) => url.searchParams.get('status') === 'active'), true)
+    })
+})
+
+describe('privacy', () => {
+    it('clears every place on sign-out, also a write not yet saved, and keeps nothing until the next sign-in', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await flush()
+        tab.history.push('/messages/9')
+        tab.store.write('detail', { scroll: 10 })
+
+        authBindings.dispatchSrvAuthEvents('logout_event', {})
+        await flush()
+        assert.deepEqual(storedPlaceKeys(tab.win), [])
+
+        tab.store.write('detail', { scroll: 20 })
+        await back(tab)
+        assert.equal(tab.store.read('messages'), undefined)
+        await flush()
+        assert.deepEqual(storedPlaceKeys(tab.win), [])
+
+        authBindings.dispatchSrvAuthEvents('jwt_changed', { jwt: 'next' } as never)
+        tab.store.write('messages', { scroll: 1 })
+        await flush()
+        assert.equal(storedPlaceKeys(tab.win).length, 1)
+    })
+
+    it('clears when another tab signs out', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        ;(win as unknown as { BroadcastChannel: typeof BroadcastChannel }).BroadcastChannel = BroadcastChannel
+        const tab = install(win)
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await flush()
+
+        const otherTab = new BroadcastChannel('asma-place')
+        otherTab.postMessage('clear')
+        await waitUntil(() => storedPlaceKeys(tab.win).length === 0)
+        otherTab.close()
+
+        tab.store.write('messages', { scroll: 700 })
+        await flush()
+        assert.deepEqual(storedPlaceKeys(tab.win), [], 'this tab still sees the old user, but keeps nothing for them')
+    })
+
+    it('does not hand one user’s place to another, and keeps it while the user is unknown', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        tab.history.push('/messages/9')
+        await back(tab)
+
+        tab.signIn(undefined)
+        assert.equal(tab.store.read('messages'), undefined)
+        tab.signIn(USER)
+        assert.deepEqual(tab.store.read('messages'), { scroll: 640 })
+
+        tab.signIn({ user_id: 'user-2', customer_id: 'tenant-1' })
+        assert.equal(tab.store.read('messages'), undefined)
+        tab.signIn(USER)
+        assert.equal(tab.store.read('messages'), undefined, 'the other user’s read dropped it')
+    })
+
+    it('starts a duplicated tab without places', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await flush()
+
+        const copy = duplicate(tab)
+        assert.equal(copy.store.read('messages'), undefined)
+        assert.deepEqual(storedPlaceKeys(copy.win), [])
+    })
+
+    it('treats a tab back from the back/forward cache as open again, so a later copy of it starts empty', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        tab.win.dispatchEvent(new tab.win.Event('pagehide'))
+        const restored = new tab.win.Event('pageshow')
+        Object.defineProperty(restored, 'persisted', { value: true })
+        tab.win.dispatchEvent(restored)
+
+        assert.equal(duplicate(tab).store.read('messages'), undefined)
+    })
+
+    it('drops another user’s places when someone signs in', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await flush()
+        tab.signIn({ user_id: 'user-2', customer_id: 'tenant-1' })
+        authBindings.dispatchSrvAuthEvents('jwt_changed', { jwt: 'next' } as never)
+        await flush()
+        assert.deepEqual(storedPlaceKeys(tab.win), [])
+    })
+})
+
+describe('storage', () => {
+    it('keeps the list the user keeps returning to, past the record cap', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        for (let visit = 0; visit < 60; visit += 1) {
+            tab.history.push(`/messages/${visit}`)
+            tab.store.write('detail', { scroll: visit })
+            await back(tab)
+        }
+        await flush()
+        assert.deepEqual(tab.store.read('messages'), { scroll: 640 })
+        assert.ok(storedPlaceKeys(tab.win).length <= 50)
+    })
+
+    it('falls back to memory when the storage is full', async () => {
+        const tab = openTab()
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 120 })
+        await flush()
+        tab.history.push('/messages/9')
+
+        const storageProto = Object.getPrototypeOf(tab.win.sessionStorage) as Storage
+        const setItem = storageProto.setItem
+        storageProto.setItem = function (key: string, value: string) {
+            if (key.startsWith('place:')) throw new tab.win.DOMException('full', 'QuotaExceededError')
+            setItem.call(this, key, value)
+        }
+        try {
+            tab.store.write('detail', { scroll: 10 })
+            await back(tab)
+            tab.store.write('messages', { scroll: 640 })
+            await flush()
+            assert.deepEqual(storedPlaceKeys(tab.win), [], 'no older copy is left to come back after a reload')
+            tab.history.push('/messages/10')
+            await back(tab)
+            assert.deepEqual(tab.store.read('messages'), { scroll: 640 })
+        } finally {
+            storageProto.setItem = setItem
+        }
+    })
+
+    it('ignores a broken stored record', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        place.mintHistoryKey(win)
+        const key = (win.history.state as { key: string }).key
+        win.sessionStorage.setItem(`place:${key}`, '{not json')
+        win.sessionStorage.setItem('place-tab', 'tab-1')
+        win.sessionStorage.setItem('place-closed', 'tab-1')
+        const tab = install(win)
+        assert.equal(tab.store.read('messages'), undefined)
+        assert.deepEqual(storedPlaceKeys(win), [])
+    })
+})
+
+describe('restoreScroll', () => {
+    function scroller(win: Window) {
+        const element = win.document.createElement('div')
+        element.appendChild(win.document.createElement('div'))
+        let height = 0
+        Object.defineProperty(element, 'scrollHeight', { get: () => height, configurable: true })
+        Object.defineProperty(element, 'clientHeight', { get: () => 500 })
+        win.document.body.appendChild(element)
+        const resizes = new Set<() => void>()
+        ;(win as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+            constructor(private readonly callback: () => void) {}
+            observe() {
+                resizes.add(this.callback)
+            }
+            disconnect() {
+                resizes.delete(this.callback)
+            }
+        }
+        return {
+            element,
+            grow: (next: number) => {
+                height = next
+                resizes.forEach((callback) => callback())
+            },
+        }
+    }
+
+    it('waits until the content is tall enough, then scrolls once', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        let result: string | undefined
+        place.restoreScroll(element, () => 1200, { onDone: (done) => (result = done) })
+        assert.equal(element.scrollTop, 0)
+        grow(1000)
+        assert.equal(result, undefined)
+        grow(2000)
+        assert.equal(element.scrollTop, 1200)
+        assert.equal(result, 'reached')
+    })
+
+    it('notices rows added after it started', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element } = scroller(win)
+        let height = 0
+        Object.defineProperty(element, 'scrollHeight', { get: () => height })
+        let result: string | undefined
+        place.restoreScroll(element, () => 1200, { onDone: (done) => (result = done) })
+        height = 2000
+        element.appendChild(win.document.createElement('div'))
+        await waitUntil(() => result !== undefined)
+        assert.equal(result, 'reached')
+        assert.equal(element.scrollTop, 1200)
+    })
+
+    it('stops when the user scrolls first', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        let result: string | undefined
+        place.restoreScroll(element, () => 1200, { onDone: (done) => (result = done) })
+        win.dispatchEvent(new win.Event('wheel'))
+        grow(2000)
+        assert.equal(result, 'cancelled')
+        assert.equal(element.scrollTop, 0)
+    })
+
+    it('goes as far as it can at the timeout, or nowhere when the anchor never appears', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        grow(900)
+        let clamped: string | undefined
+        place.restoreScroll(element, () => 1200, { timeoutMs: 10, onDone: (done) => (clamped = done) })
+        await waitUntil(() => clamped !== undefined)
+        assert.equal(clamped, 'clamped')
+        assert.equal(element.scrollTop, 400)
+
+        let missing: string | undefined
+        place.restoreScroll(element, () => undefined, { timeoutMs: 10, onDone: (done) => (missing = done) })
+        await waitUntil(() => missing !== undefined)
+        assert.equal(missing, 'missing')
+    })
+
+    it('lets a newer restore of the same area win', () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element, grow } = scroller(win)
+        const results: string[] = []
+        place.restoreScroll(element, () => 1200, { onDone: (done) => results.push(`first:${done}`) })
+        place.restoreScroll(element, () => 300, { onDone: (done) => results.push(`second:${done}`) })
+        grow(2000)
+        assert.deepEqual(results, ['first:cancelled', 'second:reached'])
+        assert.equal(element.scrollTop, 300)
+    })
+})
