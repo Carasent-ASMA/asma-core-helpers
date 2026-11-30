@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, afterEach, before, describe, it } from 'node:test'
 
-import { createBrowserHistory } from 'history'
-import type { History } from 'history'
+import { createBrowserHistory, type History } from 'history'
 import { JSDOM } from 'jsdom'
 
 import { __inspectOverlayBackForTests__, finishOverlayBackInstall, installOverlayBackPopstateListener } from './overlayBack.ts'
@@ -44,7 +43,7 @@ function install(win: TestWindow, metadata: Metadata = USER): Tab {
     win.__ASMA__SHELL__ = { auth_bindings: { getMetadata: () => current } }
     overlayAdapters.set(win, installOverlayBackPopstateListener(win))
     const freshEntry = place.mintHistoryKey(win)
-    const history = createBrowserHistory({ window: win as Window & typeof globalThis })
+    const history = place.createShellBrowserHistory(win as Window & typeof globalThis)
     finishOverlayBackInstall(win, history)
     const store = place.installPlaceStore(win, history, freshEntry)
     const events: string[] = []
@@ -801,5 +800,81 @@ describe('restoreScroll', () => {
         place.restoreScroll(element, () => -50, { onDone: (done) => (result = done) })
         assert.equal(result, 'reached')
         assert.equal(element.scrollTop, 0)
+    })
+
+    it('ignores single-spa synthetic pushState/replaceState popstates on own history calls (sync & async order)', async () => {
+        const installSingleSpaPatch = (win: TestWindow, asyncCapture = false) => {
+            const captured: EventListener[] = []
+            const rawAdd = win.addEventListener.bind(win)
+            if (asyncCapture) {
+                win.addEventListener = ((type: string, fn: EventListenerOrEventListenerObject) => {
+                    if (type === 'popstate' && typeof fn === 'function') captured.push(fn)
+                    else rawAdd(type, fn)
+                }) as typeof win.addEventListener
+            }
+            const patch = (method: 'pushState' | 'replaceState') => {
+                const orig = win.history[method].bind(win.history)
+                win.history[method] = (data, unused, url) => {
+                    const before = win.location.href
+                    orig(data, unused, url)
+                    if (before !== win.location.href) {
+                        const evt = new win.PopStateEvent('popstate', { state: win.history.state }) as PopStateEvent & {
+                            singleSpa?: boolean
+                            singleSpaTrigger?: string
+                        }
+                        evt.singleSpa = true
+                        evt.singleSpaTrigger = method
+                        if (asyncCapture) queueMicrotask(() => captured.forEach((fn) => fn(evt)))
+                        else win.dispatchEvent(evt)
+                    }
+                }
+            }
+            patch('pushState')
+            patch('replaceState')
+        }
+
+        // Order A (shell order): history installed before single-spa wraps history.pushState/replaceState (sync popstate).
+        const syncWin = createWindow('https://dev.adopus.no/my-participants/groups')
+        const syncTab = install(syncWin)
+        installSingleSpaPatch(syncWin, false)
+        const syncActions: string[] = []
+        syncTab.history.listen(({ action }) => syncActions.push(action))
+
+        syncTab.store.write('groups', { expanded: ['5-110'] })
+        syncTab.history.replace('/my-participants/groups?filter.5=selectedPnrTypes=REAL')
+        assert.deepEqual(syncActions, ['REPLACE'])
+        assert.deepEqual(syncTab.events, [])
+
+        syncTab.history.push('/patient-profile?activity_id=1')
+        assert.deepEqual(syncActions, ['REPLACE', 'PUSH'])
+        assert.deepEqual(syncTab.events, ['fresh'])
+
+        syncTab.history.back()
+        await waitUntil(() => syncTab.events.includes('restore'))
+        assert.deepEqual(syncTab.store.read('groups'), { expanded: ['5-110'] })
+
+        // Order B: single-spa captures addEventListener before history is installed (async popstate).
+        const asyncWin = createWindow('https://dev.adopus.no/my-participants/groups')
+        installSingleSpaPatch(asyncWin, true)
+        const asyncTab = install(asyncWin)
+        const asyncActions: string[] = []
+        asyncTab.history.listen(({ action }) => asyncActions.push(action))
+
+        asyncTab.store.write('groups', { expanded: ['5-110'] })
+        asyncTab.history.replace('/my-participants/groups?filter.5=selectedPnrTypes=REAL')
+        asyncTab.history.replace('/my-participants/groups?filter.5=selectedPnrTypes=DNUMBER')
+        await settle(10)
+        assert.deepEqual(asyncActions, ['REPLACE', 'REPLACE'])
+        assert.deepEqual(asyncTab.events, [])
+
+        asyncTab.history.push('/patient-profile?activity_id=2')
+        await settle(10)
+        assert.deepEqual(asyncActions, ['REPLACE', 'REPLACE', 'PUSH'])
+        assert.deepEqual(asyncTab.events, ['fresh'])
+
+        // External raw window.history.pushState outside history@5 still reaches history@5 in both orders.
+        syncWin.history.pushState({ key: 'foreign-1', idx: 9 }, '', '/foreign-route')
+        assert.equal(syncTab.history.location.pathname, '/foreign-route')
+        assert.equal(syncActions.at(-1), 'POP')
     })
 })

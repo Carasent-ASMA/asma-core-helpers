@@ -11,7 +11,7 @@ import type { IBaseJwtClaims } from 'asma-types'
 import type { ActivityStatus } from './helpers/getActivityStatus.js'
 import { finishOverlayBackInstall, installOverlayBackPopstateListener } from './overlayBack.js'
 import type { OverlayBackAdapter } from './overlayBack.js'
-import { installPlaceStore, mintHistoryKey } from './place.js'
+import { createShellBrowserHistory, installPlaceStore, mintHistoryKey } from './place.js'
 import type { PlaceStore } from './place.js'
 //import type { IGenerateSRVAuthBindings } from './helpers/generateSrvAuthBindings'
 //import type { IGenerateSRVAuthBindings } from './helpers/generateSrvAuthBindings'
@@ -220,10 +220,10 @@ function getHistory() {
     // race against history@5's own listener (CON-002).
     const overlayBack = installOverlayBackPopstateListener(realWindow)
 
-    // Before createBrowserHistory(), which keeps the key it finds.
+    // Before createShellBrowserHistory(), which keeps the key it finds.
     const freshEntry = mintHistoryKey(realWindow)
 
-    const history = createBrowserHistory()
+    const history = createShellBrowserHistory(realWindow)
 
     finishOverlayBackInstall(realWindow, history)
 

@@ -1,5 +1,4 @@
-import { Action } from 'history'
-import type { History, To } from 'history'
+import { Action, createBrowserHistory, type History, type To } from 'history'
 
 import { registerCallbackOnSrvAuthEvents } from './helpers/generateSrvAuthBindings.js'
 import { realWindow } from './helpers/getSubdomain.js'
@@ -469,4 +468,90 @@ export function restoreScroll(
 /** Test-only: removes the store's listeners and channel so a test process can exit. */
 export function __disposePlaceStoreForTests__(store: PlaceStore): void {
     disposers.get(store)?.()
+}
+
+const MAX_OWN_SINGLE_SPA_KEYS = 32
+
+/**
+ * Creates the shared `history@5` instance while shielding its internal `popstate` listener from `single-spa`'s
+ * synthetic `PopStateEvent({ singleSpa: true, singleSpaTrigger: 'pushState' | 'replaceState' })` echoes triggered by our
+ * own `history.push`/`history.replace` calls. Otherwise `history@5` turns every `replace`/`push` that changes the URL
+ * into a spurious `Action.Pop` (emitting `'restore'` before `Action.Replace`/`Action.Push` even runs).
+ */
+export function createShellBrowserHistory(win: Window): History {
+    let mutationDepth = 0
+    const ownKeys: string[] = []
+    const hadOwnAdd = Object.prototype.hasOwnProperty.call(win, 'addEventListener')
+    const prevAdd = win.addEventListener
+    const rawAdd = prevAdd.bind(win)
+    let history!: History
+
+    const rememberKey = (): void => {
+        const key = keyOf(win)
+        if (!key || ownKeys.includes(key)) return
+        ownKeys.push(key)
+        if (ownKeys.length > MAX_OWN_SINGLE_SPA_KEYS) ownKeys.shift()
+    }
+
+    const isOwnSingleSpaEcho = (event: Event): boolean => {
+        const { singleSpa, singleSpaTrigger, state } = event as Event & {
+            singleSpa?: boolean
+            singleSpaTrigger?: string
+            state?: { key?: unknown } | null
+        }
+        if (!singleSpa) return false
+        if (mutationDepth > 0) return true
+        const trigger = singleSpaTrigger === 'pushState' || singleSpaTrigger === 'replaceState'
+        return trigger && typeof state?.key === 'string' && ownKeys.includes(state.key)
+    }
+
+    win.addEventListener = function (
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+    ) {
+        if (type === 'popstate' && listener) {
+            const wrapped: EventListener = (event) => {
+                if (isOwnSingleSpaEcho(event)) return
+                if (typeof listener === 'function') listener.call(win, event)
+                else listener.handleEvent(event)
+            }
+            return rawAdd(type, wrapped, options)
+        }
+        return rawAdd(type, listener as EventListenerOrEventListenerObject, options)
+    } as typeof win.addEventListener
+
+    try {
+        history = createBrowserHistory({ window: win })
+    } finally {
+        if (hadOwnAdd) win.addEventListener = prevAdd
+        else delete (win as { addEventListener?: unknown }).addEventListener
+    }
+
+    history.listen(({ action }) => {
+        if (action === Action.Push || action === Action.Replace) rememberKey()
+    })
+
+    const push = history.push.bind(history)
+    const replace = history.replace.bind(history)
+    history.push = (to: To, state?: unknown) => {
+        mutationDepth += 1
+        try {
+            push(to, state)
+            rememberKey()
+        } finally {
+            mutationDepth -= 1
+        }
+    }
+    history.replace = (to: To, state?: unknown) => {
+        mutationDepth += 1
+        try {
+            replace(to, state)
+            rememberKey()
+        } finally {
+            mutationDepth -= 1
+        }
+    }
+
+    return history
 }
