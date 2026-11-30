@@ -99,6 +99,11 @@ export type ICheckSigninOptions<IFeaturesArr extends string> = Pick<
         full_name: string
         phone_nr: string | null
         pnr: string
+        /**
+         * Trusted optional guardian platform id from Auth (ASMA-8342). Absent on a legacy or unproven
+         * supplier; never infer it from `pnr`, a name or the legacy `<id>:<name>` string.
+         */
+        user_id?: string
     }
     of_max_connections?: number
     of_connections_per_user?: number
