@@ -126,6 +126,14 @@ read off the field rather than with a country we composed for them.
 -   **Phone numbers** (`/phone`): country-aware parsing, validation and E.164 canonicalisation
 -   **HTTP errors** (`/http-errors`): pure public-message formatting and bounded body decoding
 
+## Trusted guardian metadata
+
+The Auth metadata `legal_guardian` object can include an optional `user_id` for the trusted guardian platform identity. This is separate from the legacy combined guardian identifier in JWT claims.
+
+Producers must omit `user_id` when the identity is not proven. Consumers must accept its absence and must not infer it from a name, personal number or legacy combined identifier. Existing metadata producers remain compatible because the property is optional.
+
+Adding this type does not cause Auth to issue the field and does not enable guardian features. The Auth producer and each consumer require their own verified rollout.
+
 ## Development
 
 ```bash
