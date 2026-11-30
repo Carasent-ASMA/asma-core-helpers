@@ -11,6 +11,8 @@ import type { IBaseJwtClaims } from 'asma-types'
 import type { ActivityStatus } from './helpers/getActivityStatus.js'
 import { finishOverlayBackInstall, installOverlayBackPopstateListener } from './overlayBack.js'
 import type { OverlayBackAdapter } from './overlayBack.js'
+import { createShellBrowserHistory, installPlaceStore, mintHistoryKey } from './place.js'
+import type { PlaceStore } from './place.js'
 //import type { IGenerateSRVAuthBindings } from './helpers/generateSrvAuthBindings'
 //import type { IGenerateSRVAuthBindings } from './helpers/generateSrvAuthBindings'
 export {}
@@ -160,6 +162,8 @@ declare global {
              *  kill switch — stays `false` until a host opts in; ui-core runs registry-only until
              *  then. */
             overlayBack?: OverlayBackAdapter
+            /** Back brings a page back as the user left it (ASMA-8971). Read it with `getPlaceStore()`. */
+            place?: PlaceStore
         }
 
         _env_cloud?: Record<'adopus' | 'adcuris', Record<string, string>>
@@ -216,14 +220,21 @@ function getHistory() {
     // race against history@5's own listener (CON-002).
     const overlayBack = installOverlayBackPopstateListener(realWindow)
 
-    const history = createBrowserHistory()
+    // Before createShellBrowserHistory(), which keeps the key it finds.
+    const freshEntry = mintHistoryKey(realWindow)
+
+    // The window `createBrowserHistory()` binds to by default, not `realWindow`: test setups stub `rawWindow`.
+    const history = createShellBrowserHistory(document.defaultView ?? window)
 
     finishOverlayBackInstall(realWindow, history)
+
+    const place = installPlaceStore(realWindow, history, freshEntry)
 
     realWindow.__ASMA__SHELL__ = {
         ...realWindow.__ASMA__SHELL__,
         history,
         overlayBack,
+        place,
     }
 
     return history
