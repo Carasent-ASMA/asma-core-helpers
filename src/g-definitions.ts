@@ -223,7 +223,8 @@ function getHistory() {
     // Before createShellBrowserHistory(), which keeps the key it finds.
     const freshEntry = mintHistoryKey(realWindow)
 
-    const history = createShellBrowserHistory(realWindow)
+    // The window `createBrowserHistory()` binds to by default, not `realWindow`: test setups stub `rawWindow`.
+    const history = createShellBrowserHistory(document.defaultView ?? window)
 
     finishOverlayBackInstall(realWindow, history)
 
