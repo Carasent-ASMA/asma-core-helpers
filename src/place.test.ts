@@ -634,6 +634,20 @@ describe('restoreScroll', () => {
         assert.equal(element.scrollTop, 1200)
     })
 
+    it('notices content added deeper than a child of fixed height', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        const { element } = scroller(win)
+        let height = 0
+        Object.defineProperty(element, 'scrollHeight', { get: () => height })
+        let result: string | undefined
+        place.restoreScroll(element, () => 1200, { timeoutMs: 5000, onDone: (done) => (result = done) })
+        height = 2000
+        element.firstElementChild?.appendChild(win.document.createElement('div'))
+        await waitUntil(() => result !== undefined)
+        assert.equal(result, 'reached')
+        assert.equal(element.scrollTop, 1200)
+    })
+
     it('stops when the user scrolls first', () => {
         const win = createWindow('https://dev.adopus.no/home')
         const { element, grow } = scroller(win)
