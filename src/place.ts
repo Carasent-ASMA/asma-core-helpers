@@ -307,9 +307,10 @@ export function installPlaceStore(win: Window, history: History, freshEntry: boo
     })
     const signIn = registerCallbackOnSrvAuthEvents('jwt_changed', (jwt) => {
         const signedIn = owner()
-        if (!jwt && !signedIn) return
+        // Only a sign-in reopens: a jwt change without a jwt (another tab signed out) still sees the old user.
+        if (!jwt || !signedIn) return
         closed = false
-        for (const [key, record] of records) if (signedIn && record.owner !== signedIn) drop(key)
+        for (const [key, record] of records) if (record.owner !== signedIn) drop(key)
     })
 
     const Channel = (win as Partial<Window & typeof globalThis>).BroadcastChannel
