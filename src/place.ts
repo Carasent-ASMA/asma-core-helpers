@@ -396,7 +396,7 @@ const activeRestores = new WeakMap<Element, () => void>()
 
 /**
  * Scrolls `scroller` to `getTop()` as soon as its content is tall enough, so the top is never shown first: it
- * checks again whenever one of the scroller's children resizes. `getTop` returns `undefined` while it cannot tell
+ * checks again whenever one of the scroller's children resizes or anything inside it is added or removed. `getTop` returns `undefined` while it cannot tell
  * yet (an anchor row not rendered). Stops when reached, on user input, or after `timeoutMs`; then it leaves the
  * closest position (`clamped`), or does nothing when `getTop` never answered (`missing`). A second call for the
  * same scroller cancels the first. Returns a function that cancels.
@@ -448,10 +448,14 @@ export function restoreScroll(
 
     const observer = win?.ResizeObserver ? new win.ResizeObserver(() => attempt(false)) : undefined
     // Rows rendered after the call (paging, a list that mounts late) are children the resize observer never saw.
+    // Content grown deeper down (a micro-app inside a child of fixed height) resizes no child, so any subtree change
+    // is a reason to look again.
     const added = win?.MutationObserver
         ? new win.MutationObserver((mutations) => {
-              mutations.forEach(({ addedNodes }) =>
-                  addedNodes.forEach((node) => node instanceof win.Element && observer?.observe(node)),
+              mutations.forEach(
+                  ({ addedNodes, target }) =>
+                      target === scroller &&
+                      addedNodes.forEach((node) => node instanceof win.Element && observer?.observe(node)),
               )
               attempt(false)
           })
@@ -459,7 +463,8 @@ export function restoreScroll(
     const timer = setTimeout(() => attempt(true), options.timeoutMs ?? 3000)
     inputEvents.forEach((type) => win?.addEventListener(type, cancel, { capture: true, passive: true }))
     Array.from(scroller.children).forEach((child) => observer?.observe(child))
-    added?.observe(scroller, { childList: true })
+    // ponytail: growth without a DOM change (an image that loads late) still waits for the timeout.
+    added?.observe(scroller, { childList: true, subtree: true })
     activeRestores.set(scroller, cancel)
     attempt(false)
 
