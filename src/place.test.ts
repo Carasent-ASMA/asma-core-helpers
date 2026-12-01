@@ -407,6 +407,31 @@ describe('privacy', () => {
         assert.deepEqual(storedPlaceKeys(tab.win), [], 'this tab still sees the old user, but keeps nothing for them')
     })
 
+    it('stays closed when its own auth reports the sign-out of another tab before it drops the metadata, and reopens for the next sign-in', async () => {
+        const win = createWindow('https://dev.adopus.no/home')
+        ;(win as unknown as { BroadcastChannel: typeof BroadcastChannel }).BroadcastChannel = BroadcastChannel
+        const tab = install(win)
+        tab.history.push('/messages')
+        tab.store.write('messages', { scroll: 640 })
+        await flush()
+
+        const otherTab = new BroadcastChannel('asma-place')
+        otherTab.postMessage('clear')
+        await waitUntil(() => storedPlaceKeys(tab.win).length === 0)
+        otherTab.close()
+
+        authBindings.dispatchSrvAuthEvents('jwt_changed', undefined)
+        tab.store.write('messages', { scroll: 700 })
+        await flush()
+        assert.deepEqual(storedPlaceKeys(tab.win), [], 'jwt_changed without a jwt is no sign-in')
+
+        tab.signIn({ user_id: 'user-2', customer_id: 'tenant-1' })
+        authBindings.dispatchSrvAuthEvents('jwt_changed', { jwt: 'next' } as never)
+        tab.store.write('messages', { scroll: 1 })
+        await flush()
+        assert.equal(storedPlaceKeys(tab.win).length, 1, 'the next sign-in reopens the store')
+    })
+
     it('does not hand one user’s place to another, and keeps it while the user is unknown', async () => {
         const tab = openTab()
         tab.history.push('/messages')
