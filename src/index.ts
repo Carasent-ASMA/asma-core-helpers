@@ -50,6 +50,18 @@ export {
     type PlaceStore,
     type RestoreScrollResult,
 } from './place.js'
+export {
+    createUrlFilter,
+    isListFilterParam,
+    isOverlayHistoryEntry,
+    parseDateMs,
+    parseNumberArray,
+    replaceUrlSearch,
+    stripListFilterParams,
+    type UrlFilter,
+    type UrlFilterOptions,
+} from './urlFilter.js'
+export { goBackTo, type GoBackToOptions } from './goBackTo.js'
 
 export * from './helpers/validateNorwegianPersonalNumber.js'
 export * from './helpers/generateSyntheticNorwegianNumber.js'
