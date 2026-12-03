@@ -57,7 +57,8 @@ export function deleteParamByName(name: ISearchParams | ISearchParams[]) {
 
     deleteParams(searchParams, name)
 
-    history.replace(`${globalThis.location.pathname}?${searchParams.toString()}`)
+    // Same entry, fewer params: its router state (e.g. `qnrViewBackPath`) must survive, or the page loses its Back button.
+    history.replace(`${globalThis.location.pathname}?${searchParams.toString()}`, history.location.state)
 }
 
 export function getParamByName<Key extends ISearchParamWithValues>(name: Key) {
