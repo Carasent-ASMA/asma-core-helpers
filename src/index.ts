@@ -30,6 +30,7 @@ export * from './helpers/registerOpenReplay.js'
 export * from './helpers/urlParams.helpers.js'
 export * from './helpers/sectionPath.helpers.js'
 export * from './helpers/tableSettingsKey.js'
+export * from './helpers/settingsStorage.js'
 export * from './helpers/openReplayObject.js'
 //export * from './helpers/openReplayConfigs.js'
 export * from './helpers/sha256.js'
@@ -51,6 +52,7 @@ export {
     type RestoreScrollResult,
 } from './place.js'
 export {
+    createSavedFilter,
     createUrlFilter,
     isListFilterParam,
     isOverlayHistoryEntry,
@@ -58,6 +60,8 @@ export {
     parseNumberArray,
     replaceUrlSearch,
     stripListFilterParams,
+    type SavedFilter,
+    type SavedFilterOptions,
     type UrlFilter,
     type UrlFilterOptions,
 } from './urlFilter.js'
