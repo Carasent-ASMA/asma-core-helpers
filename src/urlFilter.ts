@@ -9,6 +9,8 @@ import {
     settingsStorage,
     writeSavedFilterEnvelope,
 } from './helpers/settingsStorage.js'
+import { readSignedInIds } from './helpers/readSignedInIds.js'
+import { sanitizeTableSettingsContext } from './helpers/tableSettingsKey.js'
 import { OVERLAY_BACK_MARKER_KEY } from './overlayBack.js'
 import { getPlaceStore, type PlaceStore } from './place.js'
 
@@ -64,6 +66,22 @@ export function parseNumberArray(values: readonly string[]): number[] | undefine
 
 type HistoryAdapter = Pick<History, 'action' | 'location' | 'replace'>
 type FilterPlaceStore = Pick<PlaceStore, 'cameFrom'> & Partial<Pick<PlaceStore, 'read' | 'write'>>
+
+// Filters recorded on a visit that is still open. `placeStore.read()` hides a record until the user comes back to
+// its entry, so a list that remounts during the same visit (even with a new filter instance) reads it from here.
+const visitRecords = new Map<string, string>()
+const MAX_VISIT_RECORDS = 128
+
+function rememberVisit(key: string | undefined, encoded: string | undefined): void {
+    if (!key) return
+    visitRecords.delete(key)
+    if (encoded === undefined) return
+    visitRecords.set(key, encoded)
+    if (visitRecords.size > MAX_VISIT_RECORDS) {
+        const oldest = visitRecords.keys().next().value
+        if (oldest !== undefined) visitRecords.delete(oldest)
+    }
+}
 
 /** Replaces `history.location.search` via `history.replace`, preserving pathname, hash, and `history.location.state`. */
 export function replaceUrlSearch(params: URLSearchParams, targetHistory: HistoryAdapter = defaultHistory): void {
@@ -211,19 +229,22 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
     } = options
 
     const { encode, decode } = createFilterCodec(options)
-    const entryArea = saved ? `url-filter:${saved.id}:${saved.context ?? ''}` : undefined
+    const entryArea = saved ? `url-filter:${saved.id}:${sanitizeTableSettingsContext(saved.context)}` : undefined
 
     const settledKeys = new Set<string>()
-    const scrubbedEmptyKeys = new Set<string>()
-    const markKey = (set: Set<string>, key: string | undefined): void => {
+    const markSettledKey = (key: string | undefined): void => {
         if (!key) return
-        set.add(key)
-        if (set.size > 64) {
-            const oldest = set.values().next().value
-            if (oldest !== undefined) set.delete(oldest)
+        settledKeys.add(key)
+        if (settledKeys.size > 64) {
+            const oldest = settledKeys.values().next().value
+            if (oldest !== undefined) settledKeys.delete(oldest)
         }
     }
-    const markSettledKey = (key: string | undefined): void => markKey(settledKeys, key)
+    // Keyed by the URL param it stands in for, so lists sharing a param share an explicit-default link, as with the URL.
+    const visitKey = (): string | undefined => {
+        const entryKey = targetHistory.location.key
+        return saved && entryKey ? `url-param:${param}|${entryKey}` : undefined
+    }
 
     const resolveWindow = (): Window | undefined => targetWindow ?? realWindow
     const resolvePlaceStore = (): FilterPlaceStore | undefined => placeStore ?? getPlaceStore()
@@ -245,14 +266,17 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
         resolvePlaceStore()?.write?.(entryArea, encoded)
     }
 
+    // Only an all-default visit needs remembering: a non-default one is in the URL. Keeps KEEP-5 explicit defaults.
+    const recordEmptyEntry = (encoded: string): void => rememberVisit(visitKey(), encoded ? undefined : '')
+
     const read = (): T => {
         const params = new URLSearchParams(targetHistory.location.search)
         const urlEncoded = readUrlEncoded(params)
         if (urlEncoded !== null) return decode(urlEncoded)
 
         if (saved && entryArea) {
-            const currentKey = targetHistory.location.key
-            if (currentKey && scrubbedEmptyKeys.has(currentKey)) return decode(null)
+            const currentVisit = visitKey()
+            if (currentVisit && visitRecords.get(currentVisit) === '') return decode(null)
 
             const entrySaved = resolvePlaceStore()?.read?.<unknown>(entryArea)
             if (typeof entrySaved === 'string') return decode(entrySaved)
@@ -287,7 +311,7 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
             replaceUrlSearch(params, targetHistory)
         }
 
-        if (encoded && targetHistory.location.key) scrubbedEmptyKeys.delete(targetHistory.location.key)
+        recordEmptyEntry(encoded)
         recordEntry(encoded)
     }
 
@@ -318,6 +342,7 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
 
     const forget = (): void => {
         reset()
+        recordEmptyEntry('')
         recordEntry('')
         if (!saved) return
         const win = resolveWindow()
@@ -328,16 +353,21 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
 
     const scrub = (): void => {
         const params = new URLSearchParams(targetHistory.location.search)
-        if (!params.has(param)) return
-        const rewritten = encode(decode(params.get(param)))
-        if (!sameValue(params.getAll(param), rewritten ? [rewritten] : [])) {
+        const urlEncoded = readUrlEncoded(params)
+        if (urlEncoded === null) return
+        const rewritten = encode(decode(urlEncoded))
+        const hasLegacy = legacyParams.some((legacy) => legacy !== param && params.has(legacy))
+        if (hasLegacy || !sameValue(params.getAll(param), rewritten ? [rewritten] : [])) {
             if (rewritten) params.set(param, rewritten)
             else params.delete(param)
+            for (const legacy of legacyParams) {
+                if (legacy !== param) params.delete(legacy)
+            }
             replaceUrlSearch(params, targetHistory)
         }
         // Preserve explicit-default / sanitized-invalid URL intent on the final entry key (KEEP-5).
         if (saved && rewritten === '') {
-            markKey(scrubbedEmptyKeys, targetHistory.location.key)
+            recordEmptyEntry('')
             recordEntry('')
         }
     }
@@ -415,12 +445,35 @@ export interface SavedFilter<T extends Record<string, unknown>> {
 export function createSavedFilter<T extends Record<string, unknown>>(options: SavedFilterOptions<T>): SavedFilter<T> {
     const { id, context, placeStore, window: targetWindow } = options
     const { encode, decode } = createFilterCodec(options)
-    const entryArea = `saved-filter:${id}:${context ?? ''}`
+    const entryArea = `saved-filter:${id}:${sanitizeTableSettingsContext(context)}`
 
     const resolveWindow = (): Window | undefined => targetWindow ?? realWindow
     const resolvePlaceStore = (): Partial<Pick<PlaceStore, 'read' | 'write'>> | undefined => placeStore ?? getPlaceStore()
 
+    // No URL carries an embedded list's filters, so every value recorded on the open visit is remembered, per user.
+    const visitKey = (): string | undefined => {
+        const win = resolveWindow()
+        const ids = win && readSignedInIds(win)
+        let entryKey: unknown
+        try {
+            entryKey = (win?.history?.state as { key?: unknown } | null | undefined)?.key
+        } catch {
+            return undefined
+        }
+        if (!ids || typeof entryKey !== 'string' || entryKey === '' || entryKey === 'default') return undefined
+        return `${entryArea}|${entryKey}|${ids.userId}|${ids.customerId}`
+    }
+
+    const recordEntry = (encoded: string): void => {
+        rememberVisit(visitKey(), encoded)
+        resolvePlaceStore()?.write?.(entryArea, encoded)
+    }
+
     const read = (): T => {
+        const currentVisit = visitKey()
+        const visit = currentVisit ? visitRecords.get(currentVisit) : undefined
+        if (visit !== undefined) return decode(visit)
+
         const entrySaved = resolvePlaceStore()?.read?.<unknown>(entryArea)
         if (typeof entrySaved === 'string') return decode(entrySaved)
 
@@ -435,12 +488,12 @@ export function createSavedFilter<T extends Record<string, unknown>>(options: Sa
     }
 
     const record = (snapshot: Partial<T> | T): void => {
-        resolvePlaceStore()?.write?.(entryArea, encode(snapshot))
+        recordEntry(encode(snapshot))
     }
 
     const save = (snapshot: Partial<T> | T): void => {
         const encoded = encode(snapshot)
-        resolvePlaceStore()?.write?.(entryArea, encoded)
+        recordEntry(encoded)
         const win = resolveWindow()
         const storageKey = getSavedFilterStorageKey({ id, context }, win)
         if (!storageKey) return
@@ -448,7 +501,7 @@ export function createSavedFilter<T extends Record<string, unknown>>(options: Sa
     }
 
     const forget = (): void => {
-        resolvePlaceStore()?.write?.(entryArea, '')
+        recordEntry('')
         const win = resolveWindow()
         const storageKey = getSavedFilterStorageKey({ id, context }, win)
         if (!storageKey) return

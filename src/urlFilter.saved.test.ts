@@ -34,6 +34,18 @@ function makeEnv(url = 'https://dev.adopus.no/inbox', ids: { user_id?: string; c
     return { dom, win, history, store }
 }
 
+/** Resolves once the history (and the place store listening before it) has handled the POP; no fixed sleep. */
+function popBy(env: ReturnType<typeof makeEnv>, delta: number): Promise<void> {
+    return new Promise((resolve) => {
+        const unlisten = env.history.listen(({ action }) => {
+            if (action !== 'POP') return
+            unlisten()
+            resolve()
+        })
+        env.history.go(delta)
+    })
+}
+
 const DEFAULTS = {
     status: 'all' as 'all' | 'unread' | 'archived',
     onlyMine: false,
@@ -170,8 +182,7 @@ describe('saved list filters (ASMA-9441)', () => {
         assert.equal(secondFilter.read().status, 'unread')
 
         // POP back to Entry 1 (simulating unmounted -> remounted new filter instance): must restore defaults, NOT `unread`.
-        env.history.go(-2)
-        await new Promise((resolve) => setTimeout(resolve, 20))
+        await popBy(env, -2)
         const remountedEntry1 = makeInboxFilter(env)
         assert.equal(remountedEntry1.read().status, 'all')
         // Storage still retains `unread` for future fresh visits.
@@ -319,8 +330,7 @@ describe('saved list filters (ASMA-9441)', () => {
         assert.deepEqual(makeConsents().read(), { active: false, declined: true, patientId: '' })
 
         // POP back to Entry 1 restores Entry 1's defaults rather than the newer saved filters.
-        env.history.go(-2)
-        await new Promise((resolve) => setTimeout(resolve, 20))
+        await popBy(env, -2)
         assert.deepEqual(makeConsents().read(), { active: true, declined: false, patientId: '' })
 
         // Nullstill clears saved filters for future fresh visits.

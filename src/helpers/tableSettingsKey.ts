@@ -24,7 +24,8 @@ export interface TableSettingsKeyOptions {
 const TABLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 const CONTEXT_PATTERN = /^[A-Za-z0-9-]{0,32}$/
 
-function sanitizeContext(context: unknown): string {
+/** The `context` part of a settings key: kept when it matches [A-Za-z0-9-]{0,32}, anything else becomes ''. */
+export function sanitizeTableSettingsContext(context: unknown): string {
     return typeof context === 'string' && CONTEXT_PATTERN.test(context) ? context : ''
 }
 
@@ -58,7 +59,7 @@ export function getTableSettingsKey(tableId: string, options?: TableSettingsKeyO
         return undefined
     }
 
-    return `${tableId}_${ids.userId}_${ids.customerId}_${sanitizeContext(options?.context)}`
+    return `${tableId}_${ids.userId}_${ids.customerId}_${sanitizeTableSettingsContext(options?.context)}`
 }
 
 /**

@@ -149,7 +149,7 @@ describe('urlFilter helpers (ASMA-9190)', () => {
         unregister()
     })
 
-    it('strips carried params only on first fresh PUSH, preserving user filters on Back and explicit links', () => {
+    it('strips carried params only on first fresh PUSH, preserving user filters on Back and explicit links', async () => {
         const env = makeEnv('https://dev.adopus.no/home')
         cleanups.push(() => place.__disposePlaceStoreForTests__(env.store))
 
@@ -175,15 +175,17 @@ describe('urlFilter helpers (ASMA-9190)', () => {
         // Even though `cameFrom` still mentions `/tasks?cal.tasks=tab=completed`, Back (POP) must NOT strip it!
         filter.write({ tab: 'completed' })
         env.history.push('/calendar/item/42')
-        env.history.back()
-        // Wait synchronously / microtask for jsdom history popstate -> emulate POP action check on restore:
-        return new Promise<void>((resolve) => {
-            setTimeout(() => {
-                assert.equal(filter.resetIfCarriedOnMount(), false)
-                assert.equal(filter.read().tab, 'completed')
+        // Wait for jsdom's async popstate rather than a fixed sleep, which flakes under a loaded parallel run.
+        await new Promise<void>((resolve) => {
+            const unlisten = env.history.listen(({ action }) => {
+                if (action !== 'POP') return
+                unlisten()
                 resolve()
-            }, 30)
+            })
+            env.history.back()
         })
+        assert.equal(filter.resetIfCarriedOnMount(), false)
+        assert.equal(filter.read().tab, 'completed')
     })
 
     it('treats same-pathname detail pushes as non-fresh for URL filter reset', () => {
