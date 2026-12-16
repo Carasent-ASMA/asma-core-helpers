@@ -2,6 +2,13 @@ import { Action, type History } from 'history'
 
 import { history as defaultHistory } from './g-definitions.js'
 import { realWindow } from './helpers/getSubdomain.js'
+import {
+    getSavedFilterStorageKey,
+    readSavedFilterEnvelope,
+    type SavedFilterKeyOptions,
+    settingsStorage,
+    writeSavedFilterEnvelope,
+} from './helpers/settingsStorage.js'
 import { OVERLAY_BACK_MARKER_KEY } from './overlayBack.js'
 import { getPlaceStore, type PlaceStore } from './place.js'
 
@@ -56,6 +63,7 @@ export function parseNumberArray(values: readonly string[]): number[] | undefine
 }
 
 type HistoryAdapter = Pick<History, 'action' | 'location' | 'replace'>
+type FilterPlaceStore = Pick<PlaceStore, 'cameFrom'> & Partial<Pick<PlaceStore, 'read' | 'write'>>
 
 /** Replaces `history.location.search` via `history.replace`, preserving pathname, hash, and `history.location.state`. */
 export function replaceUrlSearch(params: URLSearchParams, targetHistory: HistoryAdapter = defaultHistory): void {
@@ -93,65 +101,23 @@ function parseDefaultValue(defaultVal: unknown, rawValues: readonly string[]): u
     return first
 }
 
-export interface UrlFilterOptions<T extends Record<string, unknown>> {
-    /** Dotted query parameter name, e.g. `dir.cust`, `art.inbox`, `cal.tasks`. */
-    param: string
-    /** Default snapshot values. Keys listed here define the URL-serialized filter surface. */
+interface FilterCodecOptions<T extends Record<string, unknown>> {
+    /** Default snapshot values. Keys listed here define the serialized filter surface. */
     defaults: T
-    /** Keys excluded from URL encoding/decoding (person-naming filters, search text, option labels). */
+    /** Keys excluded from encoding/decoding (person-naming filters, search text, option labels). */
     notInUrl?: readonly (keyof T)[]
     /** Optional per-key value parser when default type inference is insufficient (e.g. `number[]`, nullable date ms). */
     parsers?: Partial<{ [K in keyof T]: (rawValues: readonly string[]) => T[K] | undefined }>
     /** Optional whole-snapshot validator (e.g. MST `Model.is(...)` or cross-field invariant check). */
     isValid?: (snapshot: T) => boolean
-    /** Optional per-field validator so one invalid param in a pasted link resets only that field. */
+    /** Optional per-field validator so one invalid param in a pasted link or saved value resets only that field. */
     isValidField?: <K extends keyof T>(key: K, value: T[K]) => boolean
-    /** Optional legacy param names read when `param` is absent and cleared on next write/reset. */
-    legacyParams?: readonly string[]
-    history?: HistoryAdapter
-    placeStore?: Pick<PlaceStore, 'cameFrom'>
-    window?: Window
 }
 
-export interface UrlFilter<T extends Record<string, unknown>> {
-    readonly param: string
-    encode(snapshot: Partial<T> | T): string
-    decode(encoded: string | null): T
-    read(): T
-    write(snapshot: Partial<T> | T): void
-    reset(): void
-    scrub(): void
-    /** Strips `param` on a fresh PUSH mount only when `cameFrom` proves a prior route carried that identical param value. */
-    resetIfCarriedOnMount(): boolean
-    /** True on `placeStore.listen('fresh')` when pathname changed and the active entry is not an overlay guard. */
-    shouldResetOnFresh(previousPathname: string): boolean
-}
-
-export function createUrlFilter<T extends Record<string, unknown>>(options: UrlFilterOptions<T>): UrlFilter<T> {
-    const {
-        param,
-        defaults,
-        notInUrl = [],
-        parsers = {},
-        isValid,
-        isValidField,
-        legacyParams = [],
-        history: targetHistory = defaultHistory,
-        placeStore,
-        window: targetWindow,
-    } = options
-
+function createFilterCodec<T extends Record<string, unknown>>(options: FilterCodecOptions<T>) {
+    const { defaults, notInUrl = [], parsers = {}, isValid, isValidField } = options
     const excluded = new Set<keyof T>(notInUrl)
     const keys = (Object.keys(defaults) as (keyof T)[]).filter((key) => !excluded.has(key))
-    const settledKeys = new Set<string>()
-    const markSettledKey = (key: string | undefined): void => {
-        if (!key) return
-        settledKeys.add(key)
-        if (settledKeys.size > 64) {
-            const oldest = settledKeys.values().next().value
-            if (oldest !== undefined) settledKeys.delete(oldest)
-        }
-    }
 
     const encode = (snapshot: Partial<T> | T): string => {
         const params = new URLSearchParams()
@@ -194,19 +160,111 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
         return !isValid || isValid(merged) ? merged : { ...defaults }
     }
 
+    return { encode, decode }
+}
+
+export interface UrlFilterOptions<T extends Record<string, unknown>> extends FilterCodecOptions<T> {
+    /** Dotted query parameter name, e.g. `dir.cust`, `art.inbox`, `cal.tasks`. */
+    param: string
+    /**
+     * Opt-in per-user, per-tenant saved filter persistence (ASMA-9441, KEEP-1..8).
+     * When set, `read()` resolves `URL param -> entry placeStore -> saved localStorage -> defaults`,
+     * `save()` persists to `localStorage`, and `forget()` clears both URL and `localStorage`.
+     */
+    saved?: SavedFilterKeyOptions
+    /** Optional legacy param names read when `param` is absent and cleared on next write/reset. */
+    legacyParams?: readonly string[]
+    history?: HistoryAdapter
+    placeStore?: FilterPlaceStore
+    window?: Window
+}
+
+export interface UrlFilter<T extends Record<string, unknown>> {
+    readonly param: string
+    encode(snapshot: Partial<T> | T): string
+    decode(encoded: string | null): T
+    /** True when the current URL carries `param` or any `legacyParams` (check before `scrub()` for KEEP-5 links). */
+    hasUrlParam(): boolean
+    read(): T
+    /** Updates URL + current history entry's place record only. Never writes `localStorage`. */
+    write(snapshot: Partial<T> | T): void
+    /** Calls `write(snapshot)` and persists to `localStorage` when `saved` is configured. Call only on user changes. */
+    save(snapshot: Partial<T> | T): void
+    /** Resets URL params, records default on the current history entry, and deletes saved `localStorage` filters (Nullstill). */
+    forget(): void
+    reset(): void
+    scrub(): void
+    /** Strips `param` on a fresh PUSH mount only when `cameFrom` proves a prior route carried that identical param value. */
+    resetIfCarriedOnMount(): boolean
+    /** True on `placeStore.listen('fresh')` when pathname changed and the active entry is not an overlay guard. */
+    shouldResetOnFresh(previousPathname: string): boolean
+}
+
+export function createUrlFilter<T extends Record<string, unknown>>(options: UrlFilterOptions<T>): UrlFilter<T> {
+    const {
+        param,
+        saved,
+        legacyParams = [],
+        history: targetHistory = defaultHistory,
+        placeStore,
+        window: targetWindow,
+    } = options
+
+    const { encode, decode } = createFilterCodec(options)
+    const entryArea = saved ? `url-filter:${saved.id}:${saved.context ?? ''}` : undefined
+
+    const settledKeys = new Set<string>()
+    const scrubbedEmptyKeys = new Set<string>()
+    const markKey = (set: Set<string>, key: string | undefined): void => {
+        if (!key) return
+        set.add(key)
+        if (set.size > 64) {
+            const oldest = set.values().next().value
+            if (oldest !== undefined) set.delete(oldest)
+        }
+    }
+    const markSettledKey = (key: string | undefined): void => markKey(settledKeys, key)
+
+    const resolveWindow = (): Window | undefined => targetWindow ?? realWindow
+    const resolvePlaceStore = (): FilterPlaceStore | undefined => placeStore ?? getPlaceStore()
+
+    const readUrlEncoded = (params: URLSearchParams): string | null => {
+        const direct = params.get(param)
+        if (direct !== null) return direct
+        for (const legacy of legacyParams) {
+            const candidate = params.get(legacy)
+            if (candidate !== null) return candidate
+        }
+        return null
+    }
+
+    const hasUrlParam = (): boolean => readUrlEncoded(new URLSearchParams(targetHistory.location.search)) !== null
+
+    const recordEntry = (encoded: string): void => {
+        if (!entryArea) return
+        resolvePlaceStore()?.write?.(entryArea, encoded)
+    }
+
     const read = (): T => {
         const params = new URLSearchParams(targetHistory.location.search)
-        let encoded = params.get(param)
-        if (encoded === null) {
-            for (const legacy of legacyParams) {
-                const candidate = params.get(legacy)
-                if (candidate !== null) {
-                    encoded = candidate
-                    break
-                }
+        const urlEncoded = readUrlEncoded(params)
+        if (urlEncoded !== null) return decode(urlEncoded)
+
+        if (saved && entryArea) {
+            const currentKey = targetHistory.location.key
+            if (currentKey && scrubbedEmptyKeys.has(currentKey)) return decode(null)
+
+            const entrySaved = resolvePlaceStore()?.read?.<unknown>(entryArea)
+            if (typeof entrySaved === 'string') return decode(entrySaved)
+
+            const storageKey = getSavedFilterStorageKey(saved, resolveWindow())
+            if (storageKey) {
+                const stored = readSavedFilterEnvelope(storageKey, resolveWindow())
+                if (stored !== undefined) return decode(stored)
             }
         }
-        return decode(encoded)
+
+        return decode(null)
     }
 
     const write = (snapshot: Partial<T> | T): void => {
@@ -214,19 +272,32 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
 
         const params = new URLSearchParams(targetHistory.location.search)
         const encoded = encode(snapshot)
+
         const hasLegacy = legacyParams.some((legacy) => legacy !== param && params.has(legacy))
         const existingValues = params.getAll(param)
         const targetValues = encoded ? [encoded] : []
 
-        if (!hasLegacy && sameValue(existingValues, targetValues)) return
+        if (hasLegacy || !sameValue(existingValues, targetValues)) {
+            if (encoded) params.set(param, encoded)
+            else params.delete(param)
+            for (const legacy of legacyParams) {
+                if (legacy !== param) params.delete(legacy)
+            }
 
-        if (encoded) params.set(param, encoded)
-        else params.delete(param)
-        for (const legacy of legacyParams) {
-            if (legacy !== param) params.delete(legacy)
+            replaceUrlSearch(params, targetHistory)
         }
 
-        replaceUrlSearch(params, targetHistory)
+        if (encoded && targetHistory.location.key) scrubbedEmptyKeys.delete(targetHistory.location.key)
+        recordEntry(encoded)
+    }
+
+    const save = (snapshot: Partial<T> | T): void => {
+        write(snapshot)
+        if (!saved) return
+        const win = resolveWindow()
+        const storageKey = getSavedFilterStorageKey(saved, win)
+        if (!storageKey) return
+        writeSavedFilterEnvelope(storageKey, encode(snapshot), win)
     }
 
     const reset = (): void => {
@@ -245,14 +316,30 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
         if (changed) replaceUrlSearch(params, targetHistory)
     }
 
+    const forget = (): void => {
+        reset()
+        recordEntry('')
+        if (!saved) return
+        const win = resolveWindow()
+        const storageKey = getSavedFilterStorageKey(saved, win)
+        if (!storageKey) return
+        settingsStorage.remove(storageKey, win)
+    }
+
     const scrub = (): void => {
         const params = new URLSearchParams(targetHistory.location.search)
         if (!params.has(param)) return
         const rewritten = encode(decode(params.get(param)))
-        if (sameValue(params.getAll(param), rewritten ? [rewritten] : [])) return
-        if (rewritten) params.set(param, rewritten)
-        else params.delete(param)
-        replaceUrlSearch(params, targetHistory)
+        if (!sameValue(params.getAll(param), rewritten ? [rewritten] : [])) {
+            if (rewritten) params.set(param, rewritten)
+            else params.delete(param)
+            replaceUrlSearch(params, targetHistory)
+        }
+        // Preserve explicit-default / sanitized-invalid URL intent on the final entry key (KEEP-5).
+        if (saved && rewritten === '') {
+            markKey(scrubbedEmptyKeys, targetHistory.location.key)
+            recordEntry('')
+        }
     }
 
     const resetIfCarriedOnMount = (): boolean => {
@@ -268,7 +355,7 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
         const currentValue = params.get(param)
         if (currentValue === null) return false
 
-        const store = placeStore ?? getPlaceStore()
+        const store = resolvePlaceStore()
         const carried = store?.cameFrom(
             (previous) => previous.pathname !== currentPathname && previous.searchParams.get(param) === currentValue,
         )
@@ -279,7 +366,7 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
     }
 
     const shouldResetOnFresh = (previousPathname: string): boolean => {
-        const win = targetWindow ?? realWindow
+        const win = resolveWindow()
         return targetHistory.location.pathname !== previousPathname && !isOverlayHistoryEntry(win)
     }
 
@@ -287,11 +374,95 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
         param,
         encode,
         decode,
+        hasUrlParam,
         read,
         write,
+        save,
+        forget,
         reset,
         scrub,
         resetIfCarriedOnMount,
         shouldResetOnFresh,
+    }
+}
+
+export interface SavedFilterOptions<T extends Record<string, unknown>>
+    extends SavedFilterKeyOptions,
+        FilterCodecOptions<T> {
+    placeStore?: Partial<Pick<PlaceStore, 'read' | 'write'>>
+    window?: Window
+}
+
+export interface SavedFilter<T extends Record<string, unknown>> {
+    readonly id: string
+    readonly context?: string
+    encode(snapshot: Partial<T> | T): string
+    decode(encoded: string | null): T
+    /** Resolves `current entry placeStore -> saved localStorage -> defaults`. */
+    read(): T
+    /** Records the effective filter snapshot on the current history entry only. Never touches `localStorage`. */
+    record(snapshot: Partial<T> | T): void
+    /** Calls `record(snapshot)` and persists to `localStorage`. Call only on explicit user changes. */
+    save(snapshot: Partial<T> | T): void
+    /** Records default on the current history entry and deletes the saved `localStorage` entry (Nullstill). */
+    forget(): void
+}
+
+/**
+ * Companion saved-filter helper for embedded / non-URL lists (consents, activities, overview widgets,
+ * custom-codec lists) using the same codec, `settingsStorage`, and per-entry `placeStore` contract as `createUrlFilter`.
+ */
+export function createSavedFilter<T extends Record<string, unknown>>(options: SavedFilterOptions<T>): SavedFilter<T> {
+    const { id, context, placeStore, window: targetWindow } = options
+    const { encode, decode } = createFilterCodec(options)
+    const entryArea = `saved-filter:${id}:${context ?? ''}`
+
+    const resolveWindow = (): Window | undefined => targetWindow ?? realWindow
+    const resolvePlaceStore = (): Partial<Pick<PlaceStore, 'read' | 'write'>> | undefined => placeStore ?? getPlaceStore()
+
+    const read = (): T => {
+        const entrySaved = resolvePlaceStore()?.read?.<unknown>(entryArea)
+        if (typeof entrySaved === 'string') return decode(entrySaved)
+
+        const win = resolveWindow()
+        const storageKey = getSavedFilterStorageKey({ id, context }, win)
+        if (storageKey) {
+            const stored = readSavedFilterEnvelope(storageKey, win)
+            if (stored !== undefined) return decode(stored)
+        }
+
+        return decode(null)
+    }
+
+    const record = (snapshot: Partial<T> | T): void => {
+        resolvePlaceStore()?.write?.(entryArea, encode(snapshot))
+    }
+
+    const save = (snapshot: Partial<T> | T): void => {
+        const encoded = encode(snapshot)
+        resolvePlaceStore()?.write?.(entryArea, encoded)
+        const win = resolveWindow()
+        const storageKey = getSavedFilterStorageKey({ id, context }, win)
+        if (!storageKey) return
+        writeSavedFilterEnvelope(storageKey, encoded, win)
+    }
+
+    const forget = (): void => {
+        resolvePlaceStore()?.write?.(entryArea, '')
+        const win = resolveWindow()
+        const storageKey = getSavedFilterStorageKey({ id, context }, win)
+        if (!storageKey) return
+        settingsStorage.remove(storageKey, win)
+    }
+
+    return {
+        id,
+        context,
+        encode,
+        decode,
+        read,
+        record,
+        save,
+        forget,
     }
 }

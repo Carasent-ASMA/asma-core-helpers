@@ -13,6 +13,8 @@ export interface TableSettingsKeyOptions {
      * a name; a non-string number and a 36-character UUID do not.
      */
     context?: string
+    /** Optional window override for reading signed-in metadata (defaults to `realWindow`). */
+    window?: Window
 }
 
 /**
@@ -50,7 +52,7 @@ export function getTableSettingsKey(tableId: string, options?: TableSettingsKeyO
         return undefined
     }
 
-    const ids = readSignedInIds()
+    const ids = readSignedInIds(options?.window)
 
     if (!ids) {
         return undefined
