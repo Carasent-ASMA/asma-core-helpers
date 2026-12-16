@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, describe, it } from 'node:test'
 
 import { JSDOM } from 'jsdom'
+import type { PlaceStore } from './place.ts'
 
 const globalDom = new JSDOM('', { url: 'https://dev.adopus.no/home', pretendToBeVisual: true })
 for (const name of ['window', 'document', 'localStorage', 'location'] as const) {
@@ -33,7 +34,7 @@ interface TestWindow extends Window {
 interface Env {
     win: TestWindow
     history: ReturnType<typeof place.createShellBrowserHistory>
-    store: import('./place.ts').PlaceStore
+    store: PlaceStore
     signIn: (ids: Ids) => void
     /** The document's own `urlFilter` module: a reload starts with none of the previous document's memory. */
     mod: UrlFilterModule
@@ -46,7 +47,7 @@ function install(win: TestWindow, ids: Ids, mod: UrlFilterModule = urlFilterModu
     win.__ASMA__SHELL__ = { auth_bindings: { getMetadata: () => current } }
     installOverlayBackPopstateListener(win)
     const freshEntry = place.mintHistoryKey(win)
-    const history = place.createShellBrowserHistory(win as Window & typeof globalThis)
+    const history = place.createShellBrowserHistory(win)
     finishOverlayBackInstall(win, history)
     const store = place.installPlaceStore(win, history, freshEntry)
     const env = { win, history, store, signIn: (next: Ids) => (current = next), mod }
@@ -55,7 +56,7 @@ function install(win: TestWindow, ids: Ids, mod: UrlFilterModule = urlFilterModu
 }
 
 function makeEnv(url = 'https://dev.adopus.no/inbox', ids: Ids = { user_id: 'u1', customer_id: 'c1' }): Env {
-    return install(new JSDOM('', { url, pretendToBeVisual: true }).window as unknown as TestWindow, ids)
+    return install(new JSDOM('', { url, pretendToBeVisual: true }).window, ids)
 }
 
 /** A reload: same history entry, same tab sessionStorage and origin localStorage, new document and module state. */
@@ -140,7 +141,7 @@ function undeletableWindow(env: Env): Window {
 describe('saved list filters — adversarial (ASMA-9441)', () => {
     after(() => {
         envs.forEach((env) => place.__disposePlaceStoreForTests__(env.store))
-        const defaultPlace = (globalDom.window as unknown as { __ASMA__SHELL__?: { place?: import('./place.ts').PlaceStore } })
+        const defaultPlace = (globalDom.window as unknown as { __ASMA__SHELL__?: { place?: PlaceStore } })
             .__ASMA__SHELL__?.place
         if (defaultPlace) place.__disposePlaceStoreForTests__(defaultPlace)
     })
@@ -598,6 +599,23 @@ describe('saved list filters — adversarial (ASMA-9441)', () => {
     })
 
     describe('user and customer switches', () => {
+        it('an empty visit record never overrides another identity on the same history entry', () => {
+            const env = makeEnv()
+            const filter = inbox(env)
+            filter.write(DEFAULTS)
+            const entryKey = env.history.location.key
+
+            for (const [user, customer] of [['u2', 'c1'], ['u1', 'c2']]) {
+                env.win.localStorage.setItem(keyFor(user, customer), JSON.stringify({ v: 1, filters: 'status=archived' }))
+                env.signIn({ user_id: user, customer_id: customer })
+                assert.equal(env.history.location.key, entryKey)
+                assert.equal(filter.read().status, 'archived', `${user}/${customer} reads its own saved preference`)
+            }
+
+            env.signIn({ user_id: 'u1', customer_id: 'c1' })
+            assert.deepEqual(filter.read(), DEFAULTS, 'the original identity retains its own visit default')
+        })
+
         it('u1 -> u2 -> u1 and c1 -> c2 -> c1 keep every identity\'s saved filters apart through save/write/forget cycles', () => {
             const env = makeEnv()
             const fresh = () => {

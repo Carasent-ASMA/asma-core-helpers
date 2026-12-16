@@ -243,7 +243,9 @@ export function createUrlFilter<T extends Record<string, unknown>>(options: UrlF
     // Keyed by the URL param it stands in for, so lists sharing a param share an explicit-default link, as with the URL.
     const visitKey = (): string | undefined => {
         const entryKey = targetHistory.location.key
-        return saved && entryKey ? `url-param:${param}|${entryKey}` : undefined
+        const win = resolveWindow()
+        const ids = win && readSignedInIds(win)
+        return saved && entryKey && ids ? `url-param:${param}|${entryKey}|${ids.userId}|${ids.customerId}` : undefined
     }
 
     const resolveWindow = (): Window | undefined => targetWindow ?? realWindow
