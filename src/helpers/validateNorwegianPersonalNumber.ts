@@ -100,7 +100,8 @@ export function validateNorwegianPersonalNumberAndGetBirthDate(number: string): 
 
     // Identify type based on pattern
     if (isDNumber) {
-        day = digits[0] - 4 + digits[1] * 10
+        // D-number adds 4 to the first day digit: 67… → day 27
+        day = (digits[0] - 4) * 10 + digits[1]
         // Update birth date to reflect adjusted day
         return { class: 'DNUMBER', birthDate: `${formatWithLeadingZero(day)}.${formattedMonth}.${fullYear}` }
     }
