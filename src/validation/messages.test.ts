@@ -85,7 +85,28 @@ describe('ASMA-8073 wave 3 copy', () => {
 
     it('has one URL message for the link and URL fields', () => {
         assert.equal(getValidationMessages('en').invalid_url, 'Enter a valid URL, like https://example.com.')
-        assert.equal(getValidationMessages('nb').invalid_url, 'Skriv inn en gyldig URL, for eksempel https://example.com.')
+        assert.equal(
+            getValidationMessages('nb').invalid_url,
+            'Oppgi en gyldig nettadresse, for eksempel https://example.com.',
+        )
+    })
+
+    it('uses the designer Norwegian texts for the shared catalog keys', () => {
+        assert.equal(
+            getValidationMessages('nb').invalid_name,
+            'Bruk bokstaver, mellomrom, bindestreker eller apostrofer.',
+        )
+        assert.equal(
+            getValidationMessages('nb').invalid_phone,
+            'Oppgi et gyldig telefonnummer, for eksempel +47 12 34 56 78.',
+        )
+        assert.equal(getValidationMessages('nb').duplicate_journal_id, 'Oppgi en annen journal-ID.')
+        assert.equal(getValidationMessages('nb').duplicate_personal_number, 'Oppgi et annet identitetsnummer.')
+    })
+
+    it('uses DD/MM/YYYY for the editable date field format message', () => {
+        assert.equal(getValidationMessages('en').date_invalid_format, 'Enter a valid date in DD/MM/YYYY format.')
+        assert.equal(getValidationMessages('nb').date_invalid_format, 'Oppgi en gyldig dato i formatet DD/MM/ÅÅÅÅ.')
     })
 })
 
